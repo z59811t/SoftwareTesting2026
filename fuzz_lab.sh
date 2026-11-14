@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# fuzz_lab.sh — build and run the four comparison experiments (A-D)
+# for the libpng fuzzing term project.
+# Usage:  ./fuzz_lab.sh <command>      (run ./fuzz_lab.sh help)
+set -euo pipefail
+
+# ---------------- config (edit if your paths differ) ----------------
+ROOT="${ROOT:-$HOME/libpng-fuzzing}"
+HARNESS="$ROOT/harness/fuzz_png.c"
+LIBNEW="$ROOT/libpng-new"                 # latest libpng source tree
+BIN="$ROOT/bin"
+SEEDS="$ROOT/seeds"                       # curated pngsuite seeds (already populated)
+DICT="$ROOT/experiments/png.dict"
+RES="$ROOT/experiments/results"
+
+# run length and repetitions — START SMALL, then scale up.
+# smoke test:  TIME=120 REPS=1 ./fuzz_lab.sh B
+# real runs:   TIME=86400 REPS=3 ./fuzz_lab.sh all
+TIME="${TIME:-3600}"       # seconds per fuzzing run
+REPS="${REPS:-1}"          # repetitions per condition
+
+CLANG="${CLANG:-clang}"
+CLANGXX="${CLANGXX:-clang++}"
+JOBS="$(nproc)"
+
+log(){ printf '\n\033[1;34m[fuzz_lab]\033[0m %s\n' "$*"; }
+die(){ printf '\n\033[1;31m[fuzz_lab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# ---------------- dependencies ----------------
+deps(){
+  log "checking dependencies"
+  command -v "$CLANG" >/dev/null || die "clang not found"
+  command -v ts >/dev/null || die "ts not found -> sudo apt install -y moreutils"
+  [ -f "$HARNESS" ] || die "harness not found at $HARNESS"
+  [ -d "$LIBNEW" ]  || die "libpng-new not found at $LIBNEW"
+  mkdir -p "$BIN" "$RES" "$ROOT/experiments"
+  log "ok"
+}
+
+# rebuild libpng-new in place with a given compiler + flags
+build_lib(){   # $1=CC  $2=CFLAGS
+  ( cd "$LIBNEW"
+    [ -f configure ] || ./autogen.sh >/dev/null 2>&1
+    make clean >/dev/null 2>&1 || true
+    CC="$1" CFLAGS="$2" ./configure --disable-shared >/dev/null
+    make -j"$JOBS" >/dev/null )
+}
+
+# ---------------- build all binaries ----------------
+build(){
+  deps
+  # 1) libFuzzer + sanitizers -> custom harness AND official harness
+  log "building libpng (libFuzzer + ASan/UBSan)"
+  build_lib "$CLANG" "-g -O1 -fsanitize=fuzzer-no-link,address,undefined"
+  local LIB="$LIBNEW/.libs/libpng16.a"
+
+  log "linking fuzz_new (custom harness)"
+  "$CLANG" -g -O1 -fsanitize=fuzzer,address,undefined -I"$LIBNEW" \
+     "$HARNESS" "$LIB" -lz -o "$BIN/fuzz_new"
+
+  if [ -f "$LIBNEW/contrib/oss-fuzz/libpng_read_fuzzer.cc" ]; then
+    log "linking fuzz_official (OSS-Fuzz harness)"
+    "$CLANGXX" -g -O1 -fsanitize=fuzzer,address,undefined -I"$LIBNEW" \
+       "$LIBNEW/contrib/oss-fuzz/libpng_read_fuzzer.cc" "$LIB" -lz -o "$BIN/fuzz_official"
+  else
+    log "WARNING: official harness source missing; experiment D (official) unavailable"
+  fi
+
+  # 2) coverage instrumentation -> fuzz_cov
+  log "building libpng (coverage instrumentation)"
+  build_lib "$CLANG" "-g -O1 -fprofile-instr-generate -fcoverage-mapping -fsanitize=fuzzer-no-link"
+  "$CLANG" -g -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping -I"$LIBNEW" \
+     "$HARNESS" "$LIBNEW/.libs/libpng16.a" -lz -o "$BIN/fuzz_cov"
+
+  # 3) AFL++ instrumentation -> fuzz_afl
+  if command -v afl-clang-fast >/dev/null; then
+    log "building libpng (AFL++ instrumentation)"
+    build_lib "afl-clang-fast" "-g -O1"
+    local DRIVER
+    DRIVER="$(find /usr -name 'libAFLDriver.a' 2>/dev/null | head -1 || true)"
+    [ -n "$DRIVER" ] || die "libAFLDriver.a not found (AFL++ driver); install afl++"
+    log "linking fuzz_afl (driver: $DRIVER)"
+    afl-clang-fast -g -O1 -I"$LIBNEW" "$HARNESS" "$LIBNEW/.libs/libpng16.a" -lz "$DRIVER" -o "$BIN/fuzz_afl"
+  else
+    log "WARNING: afl-clang-fast missing; experiment A (AFL side) unavailable -> sudo apt install -y afl++"
+  fi
+
+  log "build complete:"; ls -1 "$BIN"
+}
+
+# ---------------- prepare dict + seed corpora ----------------
+prep(){
+  deps
+  if [ ! -f "$DICT" ]; then
+    if [ -f "$LIBNEW/contrib/oss-fuzz/png.dict" ]; then cp "$LIBNEW/contrib/oss-fuzz/png.dict" "$DICT"
+    else die "png.dict not found; copy one into $DICT (AFL++ ships dictionaries/png.dict)"; fi
+  fi
+  [ -n "$(ls -A "$SEEDS" 2>/dev/null || true)" ] || die "seeds dir $SEEDS is empty"
+  mkdir -p "$ROOT/experiments/seeds_single" "$ROOT/experiments/seeds_empty"
+  rm -f "$ROOT/experiments/seeds_single/"*
+  local one; one="$(ls -S "$SEEDS" | tail -1)"       # smallest seed = one representative
+  cp "$SEEDS/$one" "$ROOT/experiments/seeds_single/"
+  log "prep done: dict ready; single seed=$one; empty corpus ready"
+}
+
+# ---------------- libFuzzer runner ----------------
+run_lf(){   # <label> <binary> <seeddir> <dict:0|1>
+  local label="$1" bin="$2" seed="$3" usedict="$4"
+  local dictarg=(); [ "$usedict" = "1" ] && dictarg=(-dict="$DICT")
+  local r out
+  for r in $(seq 1 "$REPS"); do
+    out="$RES/$label/run$r"; mkdir -p "$out/corpus" "$out/crashes"
+    if [ -n "$(ls -A "$seed" 2>/dev/null || true)" ]; then cp "$seed"/* "$out/corpus"/ 2>/dev/null || true; fi
+    log "[$label] run $r/$REPS (time=${TIME}s dict=$usedict seeds=$(basename "$seed"))"
+    ASAN_OPTIONS=detect_stack_use_after_return=1 \
+    "$bin" "$out/corpus" "${dictarg[@]}" \
+        -max_total_time="$TIME" -print_final_stats=1 \
+        -artifact_prefix="$out/crashes/" \
+      2>&1 | ts -s '%.s' | tee "$out/run.log" || true
+  done
+}
+
+# ---------------- AFL++ runner ----------------
+run_afl(){  # <label> <seeddir> <dict:0|1>
+  local label="$1" seed="$2" usedict="$3"
+  command -v afl-fuzz >/dev/null || die "afl-fuzz not found"
+  [ -x "$BIN/fuzz_afl" ] || die "fuzz_afl missing -> ./fuzz_lab.sh build"
+  if [ -w /proc/sys/kernel/core_pattern ]; then echo core | sudo tee /proc/sys/kernel/core_pattern >/dev/null 2>&1 || true; fi
+  export AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+  local sd="$seed"
+  [ -n "$(ls -A "$sd" 2>/dev/null || true)" ] || sd="$ROOT/experiments/seeds_single"  # AFL needs non-empty input
+  local dictarg=(); [ "$usedict" = "1" ] && dictarg=(-x "$DICT")
+  local r out
+  for r in $(seq 1 "$REPS"); do
+    out="$RES/$label/run$r"; rm -rf "$out"; mkdir -p "$out"
+    log "[$label] run $r/$REPS (time=${TIME}s)"
+    timeout "${TIME}s" afl-fuzz -i "$sd" -o "$out" "${dictarg[@]}" -- "$BIN/fuzz_afl" || true
+  done
+}
+
+# ---------------- the four experiments ----------------
+# A: engine comparison (dict held OFF on both sides for fairness)
+exp_A(){ prep; [ -x "$BIN/fuzz_new" ] || die "run build first"
+  run_lf "A/libfuzzer" "$BIN/fuzz_new" "$SEEDS" 0
+  if [ -x "$BIN/fuzz_afl" ]; then run_afl "A/afl" "$SEEDS" 0; else log "skip AFL side (fuzz_afl missing)"; fi; }
+
+# B: dictionary effect (libFuzzer, curated seeds)
+exp_B(){ prep; [ -x "$BIN/fuzz_new" ] || die "run build first"
+  run_lf "B/nodict" "$BIN/fuzz_new" "$SEEDS" 0
+  run_lf "B/dict"   "$BIN/fuzz_new" "$SEEDS" 1; }
+
+# C: seed-corpus effect (libFuzzer, dict held OFF so seeds are the only knowledge)
+exp_C(){ prep; [ -x "$BIN/fuzz_new" ] || die "run build first"
+  run_lf "C/curated" "$BIN/fuzz_new" "$SEEDS" 0
+  run_lf "C/single"  "$BIN/fuzz_new" "$ROOT/experiments/seeds_single" 0
+  run_lf "C/empty"   "$BIN/fuzz_new" "$ROOT/experiments/seeds_empty" 0; }
+
+# D: harness comparison (libFuzzer, curated seeds, dict held ON)
+exp_D(){ prep; [ -x "$BIN/fuzz_new" ] || die "run build first"
+  run_lf "D/custom" "$BIN/fuzz_new" "$SEEDS" 1
+  [ -x "$BIN/fuzz_official" ] || die "fuzz_official missing (official harness not built)"
+  run_lf "D/official" "$BIN/fuzz_official" "$SEEDS" 1; }
+
+# ---------------- coverage of a corpus ----------------
+cov(){   # <corpus_dir> <name>
+  deps; [ -x "$BIN/fuzz_cov" ] || die "fuzz_cov missing -> ./fuzz_lab.sh build"
+  local corpus="${1:?usage: ./fuzz_lab.sh cov <corpus_dir> <name>}" name="${2:-coverage}"
+  local out="$RES/coverage/$name"; mkdir -p "$out"
+  (
+    LLVM_PROFILE_FILE="$out/cov.profraw" "$BIN/fuzz_cov" "$corpus" -runs=0
+    llvm-profdata merge -sparse "$out/cov.profraw" -o "$out/cov.profdata"
+    llvm-cov report "$BIN/fuzz_cov" -instr-profile="$out/cov.profdata" | tee "$out/summary.txt"
+    llvm-cov show "$BIN/fuzz_cov" -instr-profile="$out/cov.profdata" -format=html > "$out/coverage.html" )
+  log "coverage: $out/summary.txt  +  $out/coverage.html"
+}
+
+# ---------------- dispatch ----------------
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  deps)  deps;;
+  build) build;;
+  prep)  prep;;
+  A) exp_A;;  B) exp_B;;  C) exp_C;;  D) exp_D;;
+  cov)   cov "$@";;
+  all)   build; exp_B; exp_A; exp_D; exp_C;;
+  *) cat <<EOF
+fuzz_lab.sh — libpng fuzzing experiments
+
+  deps     check dependencies
+  build    build all binaries (fuzz_new, fuzz_official, fuzz_afl, fuzz_cov)
+  prep     prepare dict + seed corpora (curated / single / empty)
+  A        experiment A : libFuzzer vs AFL++        (dict off both sides)
+  B        experiment B : dict vs no-dict           (libFuzzer)
+  C        experiment C : curated vs single vs empty seeds
+  D        experiment D : custom vs official harness
+  cov <corpus_dir> <name>   llvm-cov coverage report for a corpus
+  all      build, then B A D C
+
+Tunables:  TIME=<sec>  REPS=<n>   e.g.  TIME=86400 REPS=3 ./fuzz_lab.sh all
+Smoke test first:        TIME=120 REPS=1 ./fuzz_lab.sh B
+EOF
+  ;;
+esac

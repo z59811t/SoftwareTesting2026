@@ -4,3 +4,4 @@ out/
 corpus_*/
 crash_*/
 libpng-*/
+experiments/results/**/corpus/
