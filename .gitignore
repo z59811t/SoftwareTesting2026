@@ -1,0 +1,6 @@
+out/
+*.profraw
+*.profdata
+corpus_*/
+crash_*/
+libpng-*/
