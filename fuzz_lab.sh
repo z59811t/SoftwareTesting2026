@@ -25,6 +25,7 @@ JOBS="$(nproc)"
 
 log(){ printf '\n\033[1;34m[fuzz_lab]\033[0m %s\n' "$*"; }
 die(){ printf '\n\033[1;31m[fuzz_lab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+need_new(){ [ -x "$BIN/fuzz_new" ] || die "fuzz_new missing -> ./fuzz_lab.sh build"; }
 
 # ---------------- dependencies ----------------
 deps(){
@@ -80,7 +81,7 @@ build(){
     DRIVER="$(find /usr -name 'libAFLDriver.a' 2>/dev/null | head -1 || true)"
     [ -n "$DRIVER" ] || die "libAFLDriver.a not found (AFL++ driver); install afl++"
     log "linking fuzz_afl (driver: $DRIVER)"
-    afl-clang-fast -g -O1 -I"$LIBNEW" "$HARNESS" "$LIBNEW/.libs/libpng16.a" -lz "$DRIVER" -o "$BIN/fuzz_afl"
+    afl-clang-fast -g -O1 -I"$LIBNEW" "$HARNESS" "$LIBNEW/.libs/libpng16.a" "$DRIVER" -lz -lm -lstdc++ -o "$BIN/fuzz_afl"
   else
     log "WARNING: afl-clang-fast missing; experiment A (AFL side) unavailable -> sudo apt install -y afl++"
   fi
@@ -107,13 +108,14 @@ prep(){
 run_lf(){   # <label> <binary> <seeddir> <dict:0|1>
   local label="$1" bin="$2" seed="$3" usedict="$4"
   local dictarg=(); [ "$usedict" = "1" ] && dictarg=(-dict="$DICT")
-  local r out
-  for r in $(seq 1 "$REPS"); do
-    out="$RES/$label/run$r"; mkdir -p "$out/corpus" "$out/crashes"
+  local base="$RES/$label" start=1 r out
+  while [ -e "$base/run$start" ]; do start=$((start+1)); done   # next free run index: never overwrite
+  for r in $(seq "$start" $((start+REPS-1))); do
+    out="$base/run$r"; mkdir -p "$out/corpus" "$out/crashes"
     if [ -n "$(ls -A "$seed" 2>/dev/null || true)" ]; then cp "$seed"/* "$out/corpus"/ 2>/dev/null || true; fi
-    log "[$label] run $r/$REPS (time=${TIME}s dict=$usedict seeds=$(basename "$seed"))"
+    log "[$label] run $r (time=${TIME}s dict=$usedict seeds=$(basename "$seed"))"
     ASAN_OPTIONS=detect_stack_use_after_return=1 \
-    "$bin" "$out/corpus" "${dictarg[@]}" \
+    "$bin" "$out/corpus" "${dictarg[@]}" $(case "$bin" in *fuzz_official) echo -close_fd_mask=2;; esac) \
         -max_total_time="$TIME" -print_final_stats=1 \
         -artifact_prefix="$out/crashes/" \
       2>&1 | ts -s '%.s' | tee "$out/run.log" || true
@@ -130,10 +132,11 @@ run_afl(){  # <label> <seeddir> <dict:0|1>
   local sd="$seed"
   [ -n "$(ls -A "$sd" 2>/dev/null || true)" ] || sd="$ROOT/experiments/seeds_single"  # AFL needs non-empty input
   local dictarg=(); [ "$usedict" = "1" ] && dictarg=(-x "$DICT")
-  local r out
-  for r in $(seq 1 "$REPS"); do
-    out="$RES/$label/run$r"; rm -rf "$out"; mkdir -p "$out"
-    log "[$label] run $r/$REPS (time=${TIME}s)"
+  local base="$RES/$label" start=1 r out
+  while [ -e "$base/run$start" ]; do start=$((start+1)); done   # next free run index: never overwrite
+  for r in $(seq "$start" $((start+REPS-1))); do
+    out="$base/run$r"; mkdir -p "$out"
+    log "[$label] run $r (time=${TIME}s)"
     timeout "${TIME}s" afl-fuzz -i "$sd" -o "$out" "${dictarg[@]}" -- "$BIN/fuzz_afl" || true
   done
 }
@@ -180,7 +183,18 @@ case "$cmd" in
   deps)  deps;;
   build) build;;
   prep)  prep;;
+  # whole experiments: run every condition once; each call ADDS a new run (never overwrites)
   A) exp_A;;  B) exp_B;;  C) exp_C;;  D) exp_D;;
+  # single conditions: run ONE condition (one 24h run per call) — ideal for one-day-at-a-time
+  A.lf|A.libfuzzer) prep; need_new;   run_lf  "A/libfuzzer" "$BIN/fuzz_new" "$SEEDS" 0;;
+  A.afl)            prep;             run_afl "A/afl" "$SEEDS" 0;;
+  B.nodict)         prep; need_new;   run_lf  "B/nodict" "$BIN/fuzz_new" "$SEEDS" 0;;
+  B.dict)           prep; need_new;   run_lf  "B/dict"   "$BIN/fuzz_new" "$SEEDS" 1;;
+  C.curated)        prep; need_new;   run_lf  "C/curated" "$BIN/fuzz_new" "$SEEDS" 0;;
+  C.single)         prep; need_new;   run_lf  "C/single"  "$BIN/fuzz_new" "$ROOT/experiments/seeds_single" 0;;
+  C.empty)          prep; need_new;   run_lf  "C/empty"   "$BIN/fuzz_new" "$ROOT/experiments/seeds_empty" 0;;
+  D.custom)         prep; need_new;   run_lf  "D/custom"  "$BIN/fuzz_new" "$SEEDS" 1;;
+  D.official)       prep; [ -x "$BIN/fuzz_official" ] || die "fuzz_official missing"; run_lf "D/official" "$BIN/fuzz_official" "$SEEDS" 1;;
   cov)   cov "$@";;
   all)   build; exp_B; exp_A; exp_D; exp_C;;
   *) cat <<EOF
@@ -189,15 +203,22 @@ fuzz_lab.sh — libpng fuzzing experiments
   deps     check dependencies
   build    build all binaries (fuzz_new, fuzz_official, fuzz_afl, fuzz_cov)
   prep     prepare dict + seed corpora (curated / single / empty)
-  A        experiment A : libFuzzer vs AFL++        (dict off both sides)
-  B        experiment B : dict vs no-dict           (libFuzzer)
-  C        experiment C : curated vs single vs empty seeds
-  D        experiment D : custom vs official harness
+
+  whole experiment (runs all its conditions; each call adds a new run):
+  A  B  C  D
+
+  single condition (one run per call — use this for one-day-at-a-time):
+  A.lf   A.afl
+  B.nodict   B.dict
+  C.curated   C.single   C.empty
+  D.custom   D.official
+
   cov <corpus_dir> <name>   llvm-cov coverage report for a corpus
   all      build, then B A D C
 
-Tunables:  TIME=<sec>  REPS=<n>   e.g.  TIME=86400 REPS=3 ./fuzz_lab.sh all
-Smoke test first:        TIME=120 REPS=1 ./fuzz_lab.sh B
+Every run auto-numbers run1, run2, run3... and NEVER overwrites an existing run.
+Tunables:  TIME=<sec>  REPS=<n>   e.g.  TIME=86400 ./fuzz_lab.sh B.dict
+Smoke test first:        TIME=120 ./fuzz_lab.sh B.dict
 EOF
   ;;
 esac
