@@ -1,0 +1,74 @@
+0.000007 INFO: Running with entropic power schedule (0xFF, 100).
+0.000071 INFO: Seed: 3534694397
+0.000081 INFO: Loaded 1 modules   (26992 inline 8-bit counters): 26992 [0x56ae815fda60, 0x56ae816043d0), 
+0.000085 INFO: Loaded 1 PC tables (26992 PCs): 26992 [0x56ae816043d0,0x56ae8166dad0), 
+0.000089 INFO:      354 files found in /home/tung/libpng-fuzzing/experiments/results/old/curated/run3/corpus
+0.000092 INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4164 bytes
+0.000095 INFO: seed corpus: files: 354 min: 30b max: 4164b total: 435546b rss: 35Mb
+0.000098 =================================================================
+0.000102 ==3332==ERROR: AddressSanitizer: stack-use-after-return on address 0x7b875e8000b0 at pc 0x56ae8145f2ed bp 0x7ffd31b222b0 sp 0x7ffd31b222a8
+0.000105 WRITE of size 8 at 0x7b875e8000b0 thread T0
+0.018712     #0 0x56ae8145f2ec in png_safe_execute /home/tung/libpng-fuzzing/libpng-old/pngerror.c:954:29
+0.018812     #1 0x56ae81455960 in png_image_free /home/tung/libpng-fuzzing/libpng-old/png.c:4598:13
+0.018822     #2 0x56ae8145f10b in png_safe_execute /home/tung/libpng-fuzzing/libpng-old/pngerror.c:958:7
+0.018839     #3 0x56ae81437835 in LLVMFuzzerTestOneInput /home/tung/libpng-fuzzing/harness/fuzz_png.c:11:10
+0.018842     #4 0x56ae81334a7f in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/home/tung/libpng-fuzzing/bin/fuzz_old+0x168a7f) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018846     #5 0x56ae813340a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) (/home/tung/libpng-fuzzing/bin/fuzz_old+0x1680a9) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018850     #6 0x56ae81335ec2 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::vector<fuzzer::SizedFile, std::allocator<fuzzer::SizedFile>>&) (/home/tung/libpng-fuzzing/bin/fuzz_old+0x169ec2) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018853     #7 0x56ae813363db in fuzzer::Fuzzer::Loop(std::vector<fuzzer::SizedFile, std::allocator<fuzzer::SizedFile>>&) (/home/tung/libpng-fuzzing/bin/fuzz_old+0x16a3db) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018856     #8 0x56ae813233b0 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/home/tung/libpng-fuzzing/bin/fuzz_old+0x1573b0) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018859     #9 0x56ae8134e0b6 in main (/home/tung/libpng-fuzzing/bin/fuzz_old+0x1820b6) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018862     #10 0x7f876082a600  (/usr/lib/x86_64-linux-gnu/libc.so.6+0x2a600) (BuildId: 9851d79b1f32e900a27f8d0a68e29d750303f0c6)
+0.018867     #11 0x7f876082a717 in __libc_start_main (/usr/lib/x86_64-linux-gnu/libc.so.6+0x2a717) (BuildId: 9851d79b1f32e900a27f8d0a68e29d750303f0c6)
+0.018870     #12 0x56ae81317bb4 in _start (/home/tung/libpng-fuzzing/bin/fuzz_old+0x14bbb4) (BuildId: 6600b67dfb7271d08d941d3b88472966adfa5345)
+0.018873 
+0.018876 Address 0x7b875e8000b0 is located in stack of thread T0 at offset 48 in frame
+0.018881     #0 0x56ae81455ae7 in png_image_free_function /home/tung/libpng-fuzzing/libpng-old/png.c:4529
+0.018884 
+0.018887   This frame has 1 object(s):
+0.018890     [32, 80) 'c' (line 4532) <== Memory access at offset 48 is inside this variable
+0.018893 HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+0.018897       (longjmp and C++ exceptions *are* supported)
+0.019106 SUMMARY: AddressSanitizer: stack-use-after-return /home/tung/libpng-fuzzing/libpng-old/pngerror.c:954:29 in png_safe_execute
+0.019312 Shadow bytes around the buggy address:
+0.019357   0x7b875e7ffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019368   0x7b875e7ffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019373   0x7b875e7fff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019385   0x7b875e7fff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019394   0x7b875e800000: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+0.019399 =>0x7b875e800080: f5 f5 f5 f5 f5 f5[f5]f5 f5 f5 f5 f5 f5 f5 f5 f5
+0.019408   0x7b875e800100: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019411   0x7b875e800180: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019414   0x7b875e800200: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019417   0x7b875e800280: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019420   0x7b875e800300: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0.019424 Shadow byte legend (one shadow byte represents 8 application bytes):
+0.019427   Addressable:           00
+0.019430   Partially addressable: 01 02 03 04 05 06 07 
+0.019433   Heap left redzone:       fa
+0.019436   Freed heap region:       fd
+0.019439   Stack left redzone:      f1
+0.019442   Stack mid redzone:       f2
+0.019445   Stack right redzone:     f3
+0.019448   Stack after return:      f5
+0.019452   Stack use after scope:   f8
+0.019456   Global redzone:          f9
+0.019459   Global init order:       f6
+0.019463   Poisoned by user:        f7
+0.019467   Container overflow:      fc
+0.019472   Array cookie:            ac
+0.019476   Intra object redzone:    bb
+0.019481   ASan internal:           fe
+0.019486   Left alloca redzone:     ca
+0.019491   Right alloca redzone:    cb
+0.019497 ==3332==ABORTING
+0.019500 MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0.019503 0x89,0x50,0x4e,0x47,0xd,0xa,0x1a,0xa,0x0,0x0,0x0,0xd,0x49,0x48,0x44,0x52,0x0,0x0,0x0,0x20,0x0,0x0,0x0,0x20,0x10,0x2,0x89,0x50,0x4e,0x47,
+0.019508 \211PNG\015\012\032\012\000\000\000\015IHDR\000\000\000 \000\000\000 \020\002\211PNG
+0.019636 artifact_prefix='/home/tung/libpng-fuzzing/experiments/results/old/curated/run3/crashes/'; Test unit written to /home/tung/libpng-fuzzing/experiments/results/old/curated/run3/crashes/crash-1b5f60afda4d44dd5266a1cbfd9204b003e26037
+0.019671 Base64: iVBORw0KGgoAAAANSUhEUgAAACAAAAAgEAKJUE5H
+0.019681 stat::number_of_executed_units: 2
+0.019687 stat::average_exec_per_sec:     0
+0.019692 stat::new_units_added:          0
+0.019697 stat::slowest_unit_time_sec:    0
+0.019702 stat::peak_rss_mb:              36

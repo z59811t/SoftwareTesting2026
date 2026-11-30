@@ -8,6 +8,7 @@ set -euo pipefail
 ROOT="${ROOT:-$HOME/libpng-fuzzing}"
 HARNESS="$ROOT/harness/fuzz_png.c"
 LIBNEW="$ROOT/libpng-new"                 # latest libpng source tree
+LIBOLD="${LIBOLD:-$ROOT/libpng-old}"      # vulnerable libpng (v1.6.35) source tree
 BIN="$ROOT/bin"
 SEEDS="$ROOT/seeds"                       # curated pngsuite seeds (already populated)
 DICT="$ROOT/experiments/png.dict"
@@ -16,6 +17,7 @@ RES="$ROOT/experiments/results"
 # run length and repetitions — START SMALL, then scale up.
 # smoke test:  TIME=120 REPS=1 ./fuzz_lab.sh B
 # real runs:   TIME=86400 REPS=3 ./fuzz_lab.sh all
+USER_TIME="${TIME:-}"; USER_REPS="${REPS:-}"   # remember what the user explicitly set
 TIME="${TIME:-3600}"       # seconds per fuzzing run
 REPS="${REPS:-1}"          # repetitions per condition
 
@@ -39,8 +41,8 @@ deps(){
 }
 
 # rebuild libpng-new in place with a given compiler + flags
-build_lib(){   # $1=CC  $2=CFLAGS
-  ( cd "$LIBNEW"
+build_lib(){   # $1=CC  $2=CFLAGS  [$3=source tree, default libpng-new]
+  ( cd "${3:-$LIBNEW}"
     [ -f configure ] || ./autogen.sh >/dev/null 2>&1
     make clean >/dev/null 2>&1 || true
     CC="$1" CFLAGS="$2" ./configure --disable-shared >/dev/null
@@ -177,6 +179,61 @@ cov(){   # <corpus_dir> <name>
   log "coverage: $out/summary.txt  +  $out/coverage.html"
 }
 
+# ---------------- old version (v1.6.35): time-to-first-crash ----------------
+build_old(){
+  deps; [ -d "$LIBOLD" ] || die "old libpng not found at $LIBOLD  (set LIBOLD=/path/to/libpng-1.6.35)"
+  log "building OLD libpng at $LIBOLD (libFuzzer + ASan/UBSan)"
+  build_lib "$CLANG" "-g -O1 -fsanitize=fuzzer-no-link,address,undefined" "$LIBOLD"
+  "$CLANG" -g -O1 -fsanitize=fuzzer,address,undefined -I"$LIBOLD" \
+     "$HARNESS" "$LIBOLD/.libs/libpng16.a" -lz -lm -o "$BIN/fuzz_old"
+  log "built $BIN/fuzz_old"
+}
+
+old_run(){   # <condition> <seeddir>   -> 3 runs (default), 30 min cap each, then prints the table
+  [ -x "$BIN/fuzz_old" ] || die "fuzz_old missing -> ./fuzz_lab.sh build-old"
+  TIME="${USER_TIME:-1800}"; REPS="${USER_REPS:-3}"
+  local base="$RES/old/$1" before=1
+  while [ -e "$base/run$before" ]; do before=$((before+1)); done
+  run_lf "old/$1" "$BIN/fuzz_old" "$2" 0
+  local r; for r in $(seq "$before" $((before+REPS-1))); do echo "$TIME" > "$base/run$r/limit"; done
+  old_table
+}
+
+old_table(){   # summarise every run under results/old into a markdown table
+  local out="$RES/old/time_to_crash.md" cond d run lim line secs kind
+  [ -d "$RES/old" ] || die "no old-version runs yet"
+  { echo "| condition | run | time to first crash (s) | crash type |"
+    echo "|---|---|---|---|"
+    for cond in "$RES"/old/*/; do
+      [ -d "$cond" ] || continue
+      for d in $(ls -d "$cond"run* 2>/dev/null | sort -V); do
+        run="$(basename "$d")"; lim="$(cat "$d/limit" 2>/dev/null || echo '?')"
+        line="$(grep -m1 -E 'ERROR: (AddressSanitizer|libFuzzer)' "$d/run.log" 2>/dev/null || true)"
+        if [ -n "$line" ] && [ -n "$(ls -A "$d/crashes" 2>/dev/null || true)" ]; then
+          secs="$(printf '%s' "$line" | awk '{printf "%.1f", $1}')"
+          kind="$(printf '%s' "$line" | sed -E 's/.*ERROR: //; s/ on address.*//; s/ \(pid.*//')"
+        else secs=">$lim"; kind="no crash within limit"; fi
+        echo "| $(basename "$cond") | $run | $secs | $kind |"
+      done
+    done
+    echo; echo "| condition | runs | crashed | median (s) | min (s) | max (s) |"; echo "|---|---|---|---|---|---|"
+    for cond in "$RES"/old/*/; do
+      [ -d "$cond" ] || continue
+      local n=0 times=()
+      for d in "$cond"run*; do
+        [ -d "$d" ] || continue; n=$((n+1))
+        line="$(grep -m1 -E 'ERROR: (AddressSanitizer|libFuzzer)' "$d/run.log" 2>/dev/null || true)"
+        if [ -n "$line" ] && [ -n "$(ls -A "$d/crashes" 2>/dev/null || true)" ]; then times+=("$(printf '%s' "$line" | awk '{printf "%.1f", $1}')"); fi
+      done
+      if [ "${#times[@]}" -gt 0 ]; then
+        printf '%s\n' "${times[@]}" | sort -n | awk -v c="$(basename "$cond")" -v n="$n" \
+          '{a[NR]=$1} END{m=(NR%2)?a[(NR+1)/2]:(a[NR/2]+a[NR/2+1])/2; printf "| %s | %d | %d | %.1f | %.1f | %.1f |\n", c, n, NR, m, a[1], a[NR]}'
+      else echo "| $(basename "$cond") | $n | 0 | - | - | - |"; fi
+    done
+  } > "$out"
+  cat "$out"; log "table saved: $out"
+}
+
 # ---------------- dispatch ----------------
 cmd="${1:-help}"; shift || true
 case "$cmd" in
@@ -195,6 +252,11 @@ case "$cmd" in
   C.empty)          prep; need_new;   run_lf  "C/empty"   "$BIN/fuzz_new" "$ROOT/experiments/seeds_empty" 0;;
   D.custom)         prep; need_new;   run_lf  "D/custom"  "$BIN/fuzz_new" "$SEEDS" 1;;
   D.official)       prep; [ -x "$BIN/fuzz_official" ] || die "fuzz_official missing"; run_lf "D/official" "$BIN/fuzz_official" "$SEEDS" 1;;
+  build-old)        build_old;;
+  old.curated)      prep; old_run curated "$SEEDS";;
+  old.single)       prep; old_run single  "$ROOT/experiments/seeds_single";;
+  old.empty)        prep; old_run empty   "$ROOT/experiments/seeds_empty";;
+  old.table)        old_table;;
   cov)   cov "$@";;
   all)   build; exp_B; exp_A; exp_D; exp_C;;
   *) cat <<EOF
@@ -212,6 +274,11 @@ fuzz_lab.sh — libpng fuzzing experiments
   B.nodict   B.dict
   C.curated   C.single   C.empty
   D.custom   D.official
+
+  old version (v1.6.35) time-to-first-crash — 3 runs x 30 min cap by default:
+  build-old                 build bin/fuzz_old from \$LIBOLD (default: libpng-old)
+  old.curated  old.single  old.empty    run, then print the table
+  old.table                 re-print the table (results/old/time_to_crash.md)
 
   cov <corpus_dir> <name>   llvm-cov coverage report for a corpus
   all      build, then B A D C
