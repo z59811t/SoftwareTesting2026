@@ -7,6 +7,7 @@ set -euo pipefail
 # ---------------- config (edit if your paths differ) ----------------
 ROOT="${ROOT:-$HOME/libpng-fuzzing}"
 HARNESS="$ROOT/harness/fuzz_png.c"
+HARNESS2="$ROOT/harness/fuzz_png_v2.c"   # harness v2 (low-level API + transforms + png_get_*)
 LIBNEW="$ROOT/libpng-new"                 # latest libpng source tree
 LIBOLD="${LIBOLD:-$ROOT/libpng-old}"      # vulnerable libpng (v1.6.35) source tree
 BIN="$ROOT/bin"
@@ -101,7 +102,9 @@ prep(){
   [ -n "$(ls -A "$SEEDS" 2>/dev/null || true)" ] || die "seeds dir $SEEDS is empty"
   mkdir -p "$ROOT/experiments/seeds_single" "$ROOT/experiments/seeds_empty"
   rm -f "$ROOT/experiments/seeds_single/"*
-  local one; one="$(ls -S "$SEEDS" | tail -1)"       # smallest seed = one representative
+  # single seed = the smallest VALID PngSuite image (*.png); override with SINGLE=<file name in seeds/>
+  local one; one="${SINGLE:-$(cd "$SEEDS" && ls -S -- *.png 2>/dev/null | tail -1)}"
+  [ -n "$one" ] && [ -f "$SEEDS/$one" ] || die "no .png seed found in $SEEDS (set SINGLE=<file>)"
   cp "$SEEDS/$one" "$ROOT/experiments/seeds_single/"
   log "prep done: dict ready; single seed=$one; empty corpus ready"
 }
@@ -234,6 +237,72 @@ old_table(){   # summarise every run under results/old into a markdown table
   cat "$out"; log "table saved: $out"
 }
 
+# ---------------- coverage of a corpus through the OFFICIAL harness ----------------
+# Experiment D: the official corpus must be replayed through a coverage build of the
+# official harness (not fuzz_cov, which is the custom harness).
+cov_official(){   # <corpus_dir> <name>
+  deps
+  local corpus="${1:?usage: ./fuzz_lab.sh cov-official <corpus_dir> <name>}" name="${2:-coverage_official}"
+  local src="$LIBNEW/contrib/oss-fuzz/libpng_read_fuzzer.cc"
+  [ -f "$src" ] || die "official harness source missing: $src"
+  if [ ! -x "$BIN/fuzz_cov_official" ]; then
+    log "building libpng (coverage instrumentation) for the official harness"
+    build_lib "$CLANG" "-g -O1 -fprofile-instr-generate -fcoverage-mapping -fsanitize=fuzzer-no-link"
+    "$CLANGXX" -g -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping -I"$LIBNEW" \
+       "$src" "$LIBNEW/.libs/libpng16.a" -lz -lm -o "$BIN/fuzz_cov_official"
+  fi
+  local out="$RES/coverage/$name"; mkdir -p "$out"
+  (
+    LLVM_PROFILE_FILE="$out/cov.profraw" "$BIN/fuzz_cov_official" "$corpus" -runs=0 -close_fd_mask=2
+    llvm-profdata merge -sparse "$out/cov.profraw" -o "$out/cov.profdata"
+    llvm-cov report "$BIN/fuzz_cov_official" -instr-profile="$out/cov.profdata" | tee "$out/summary.txt"
+    llvm-cov show "$BIN/fuzz_cov_official" -instr-profile="$out/cov.profdata" -format=html > "$out/coverage.html" )
+  log "coverage (official harness): $out/summary.txt  +  $out/coverage.html"
+}
+
+# ---------------- harness v2 ----------------
+build_v2(){
+  deps; [ -f "$HARNESS2" ] || die "harness v2 missing: $HARNESS2"
+  log "building libpng (libFuzzer + ASan/UBSan) for harness v2"
+  build_lib "$CLANG" "-g -O1 -fsanitize=fuzzer-no-link,address,undefined"
+  "$CLANG" -g -O1 -fsanitize=fuzzer,address,undefined -I"$LIBNEW" \
+     "$HARNESS2" "$LIBNEW/.libs/libpng16.a" -lz -lm -o "$BIN/fuzz_v2"
+  log "building libpng (coverage instrumentation) for harness v2"
+  build_lib "$CLANG" "-g -O1 -fprofile-instr-generate -fcoverage-mapping -fsanitize=fuzzer-no-link"
+  "$CLANG" -g -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping -I"$LIBNEW" \
+     "$HARNESS2" "$LIBNEW/.libs/libpng16.a" -lz -lm -o "$BIN/fuzz_cov_v2"
+  log "built $BIN/fuzz_v2 and $BIN/fuzz_cov_v2"
+}
+
+cov_v2(){   # <corpus_dir> <name>
+  deps; [ -x "$BIN/fuzz_cov_v2" ] || die "fuzz_cov_v2 missing -> ./fuzz_lab.sh build-v2"
+  local corpus="${1:?usage: ./fuzz_lab.sh cov-v2 <corpus_dir> <name>}" name="${2:-coverage_v2}"
+  local out="$RES/coverage/$name"; mkdir -p "$out"
+  (
+    LLVM_PROFILE_FILE="$out/cov.profraw" "$BIN/fuzz_cov_v2" "$corpus" -runs=0
+    llvm-profdata merge -sparse "$out/cov.profraw" -o "$out/cov.profdata"
+    llvm-cov report "$BIN/fuzz_cov_v2" -instr-profile="$out/cov.profdata" | tee "$out/summary.txt"
+    llvm-cov show "$BIN/fuzz_cov_v2" -instr-profile="$out/cov.profdata" -format=html > "$out/coverage.html" )
+  log "coverage (harness v2): $out/summary.txt  +  $out/coverage.html"
+}
+
+# read-path line coverage (libpng minus the 4 write-only files) for every coverage/*/summary.txt
+readpath(){
+  python3 - "$RES/coverage" <<'PY'
+import sys, os, glob
+W = {"pngwio.c", "pngwrite.c", "pngwtran.c", "pngwutil.c"}
+print(f"{'name':22s} {'read-path lines':>16s}  {'%':>7s}")
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*", "summary.txt"))):
+    tot = miss = 0
+    for line in open(f):
+        p = line.split()
+        if len(p) >= 13 and p[0].endswith(".c") and not p[0].startswith(("harness/", "contrib/")):
+            if os.path.basename(p[0]) in W: continue
+            tot += int(p[7]); miss += int(p[8])
+    if tot: print(f"{os.path.basename(os.path.dirname(f)):22s} {tot-miss:>7d} / {tot:<7d}  {100*(tot-miss)/tot:6.2f}%")
+PY
+}
+
 # ---------------- dispatch ----------------
 cmd="${1:-help}"; shift || true
 case "$cmd" in
@@ -258,6 +327,11 @@ case "$cmd" in
   old.empty)        prep; old_run empty   "$ROOT/experiments/seeds_empty";;
   old.table)        old_table;;
   cov)   cov "$@";;
+  cov-official) cov_official "$@";;
+  build-v2)         build_v2;;
+  E.v2)             prep; [ -x "$BIN/fuzz_v2" ] || die "fuzz_v2 missing -> ./fuzz_lab.sh build-v2"; run_lf "E/v2" "$BIN/fuzz_v2" "$SEEDS" 1;;
+  cov-v2)           cov_v2 "$@";;
+  readpath)         readpath;;
   all)   build; exp_B; exp_A; exp_D; exp_C;;
   *) cat <<EOF
 fuzz_lab.sh — libpng fuzzing experiments
@@ -280,6 +354,11 @@ fuzz_lab.sh — libpng fuzzing experiments
   old.curated  old.single  old.empty    run, then print the table
   old.table                 re-print the table (results/old/time_to_crash.md)
 
+  cov-official <corpus_dir> <name>   same, through a coverage build of the OSS-Fuzz harness (experiment D)
+  build-v2                  build bin/fuzz_v2 + bin/fuzz_cov_v2 from harness/fuzz_png_v2.c
+  E.v2                      harness v2, curated seeds + dictionary (same setting as B.dict / D.official)
+  cov-v2 <corpus_dir> <name>   coverage through the v2 coverage build
+  readpath                  read-path line coverage of every coverage/*/summary.txt
   cov <corpus_dir> <name>   llvm-cov coverage report for a corpus
   all      build, then B A D C
 
