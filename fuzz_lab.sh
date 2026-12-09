@@ -330,6 +330,8 @@ case "$cmd" in
   cov-official) cov_official "$@";;
   build-v2)         build_v2;;
   E.v2)             prep; [ -x "$BIN/fuzz_v2" ] || die "fuzz_v2 missing -> ./fuzz_lab.sh build-v2"; run_lf "E/v2" "$BIN/fuzz_v2" "$SEEDS" 1;;
+  E.v2.empty)       prep; [ -x "$BIN/fuzz_v2" ] || die "fuzz_v2 missing -> ./fuzz_lab.sh build-v2"; run_lf "E/v2empty" "$BIN/fuzz_v2" "$ROOT/experiments/seeds_empty" 0;;
+  E.v2.single)      prep; [ -x "$BIN/fuzz_v2" ] || die "fuzz_v2 missing -> ./fuzz_lab.sh build-v2"; run_lf "E/v2single" "$BIN/fuzz_v2" "$ROOT/experiments/seeds_single" 0;;
   cov-v2)           cov_v2 "$@";;
   readpath)         readpath;;
   all)   build; exp_B; exp_A; exp_D; exp_C;;
