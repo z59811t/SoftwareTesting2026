@@ -5,3 +5,7 @@ corpus_*/
 crash_*/
 libpng-*/
 experiments/results/**/corpus/
+bin/
+coverage.html
+libpng-old
+experiments/seeds_single/
